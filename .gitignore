@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.pyc
+
+# Virtual Environment
+.venv/
+venv/
+
+# VS Code
+.vscode/
+
+# Database
+*.db
+
+# Excel
+*.xlsx
+
+# Logs
+*.log
+
+# Secrets
+.env
+
+# API Keys
+config/secrets.json
+
+# Local AI/context files
+\# *.md
+
+# User-specific application data
+items.json
+settings.json

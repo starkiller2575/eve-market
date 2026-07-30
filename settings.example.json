@@ -1,0 +1,4 @@
+{
+    "eve_sso_client_id": "PASTE_YOUR_CLIENT_ID_HERE",
+    "eve_sso_redirect_uri": "http://localhost:8765/callback"
+}
