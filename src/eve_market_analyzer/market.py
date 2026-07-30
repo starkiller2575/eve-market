@@ -2,6 +2,7 @@
 
 import json
 import sys
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,27 @@ STRUCTURE_ID_MIN = 1_000_000_000_000
 # Один ордер ESI представлен словарём с ключами вроде price и volume_remain.
 MarketOrder = dict[str, Any]
 LocationInfo = tuple[str, int | None]
+
+
+@dataclass(frozen=True)
+class OrderQuote:
+    """Итог исполнения заданного количества по нескольким ордерам."""
+
+    requested_volume: int
+    filled_volume: int
+    total_price: float
+
+    @property
+    def average_price(self) -> float:
+        """Вернуть среднюю цену фактически исполненной части партии."""
+        if self.filled_volume == 0:
+            return 0.0
+        return self.total_price / self.filled_volume
+
+    @property
+    def missing_volume(self) -> int:
+        """Вернуть объём, которого не хватает в подходящих ордерах."""
+        return self.requested_volume - self.filled_volume
 
 
 def load_items(file_path: Path) -> dict[str, int]:
@@ -149,6 +171,27 @@ def find_solar_system(system_name: str) -> tuple[str, int]:
         return str(systems[0]["name"]), int(systems[0]["id"])
     except (KeyError, TypeError, ValueError) as error:
         raise RuntimeError("ESI вернул неполные данные солнечной системы") from error
+
+
+@lru_cache(maxsize=256)
+def get_system_region_id(system_id: int) -> int:
+    """Получить ID региона, в котором находится солнечная система."""
+    try:
+        system_response = requests.get(
+            f"{ESI_BASE_URL}/universe/systems/{system_id}/",
+            timeout=REQUEST_TIMEOUT,
+        )
+        system_response.raise_for_status()
+        constellation_id = int(system_response.json()["constellation_id"])
+
+        constellation_response = requests.get(
+            f"{ESI_BASE_URL}/universe/constellations/{constellation_id}/",
+            timeout=REQUEST_TIMEOUT,
+        )
+        constellation_response.raise_for_status()
+        return int(constellation_response.json()["region_id"])
+    except (requests.RequestException, KeyError, TypeError, ValueError) as error:
+        raise RuntimeError(f"Не удалось определить регион системы: {error}") from error
 
 
 def get_market_orders(region_id: int, type_id: int) -> list[MarketOrder]:
@@ -344,14 +387,77 @@ def get_best_orders(
     )[:limit]
 
 
+def is_buy_order_in_range(
+    order: MarketOrder,
+    *,
+    origin_system_id: int,
+    origin_region_id: int,
+    order_system_id: int,
+    jump_count: int,
+) -> bool:
+    """Проверить, принимает ли Buy-ордер товар из выбранной системы.
+
+    Диапазон ``station`` нельзя подтвердить только по названию системы:
+    персонаж должен находиться именно на станции ордера. Поэтому такой ордер
+    консервативно исключается из списка доступных «из текущей системы».
+    """
+    order_range = str(order.get("range", "station")).casefold()
+    if order_range == "region":
+        return origin_region_id == REGION_ID
+    if order_range == "solarsystem":
+        return origin_system_id == order_system_id
+    if order_range == "station":
+        return False
+
+    try:
+        allowed_jumps = int(order_range)
+    except ValueError:
+        return False
+    return origin_region_id == REGION_ID and jump_count <= allowed_jumps
+
+
+def calculate_order_quote(
+    orders: list[MarketOrder],
+    quantity: int,
+) -> OrderQuote:
+    """Рассчитать сумму и среднюю цену партии по отсортированному стакану.
+
+    Ордер пропускается, если оставшаяся часть запрошенной партии меньше его
+    ``min_volume``. Это предотвращает расчёт сделки, которую нельзя исполнить.
+    """
+    if quantity <= 0:
+        raise ValueError("Количество должно быть больше нуля")
+
+    remaining = quantity
+    total_price = 0.0
+    filled_volume = 0
+
+    for order in orders:
+        if remaining == 0:
+            break
+        available = max(0, int(order.get("volume_remain", 0)))
+        minimum = max(1, int(order.get("min_volume", 1)))
+        taken = min(remaining, available)
+        if taken < minimum:
+            continue
+        filled_volume += taken
+        remaining -= taken
+        total_price += taken * float(order.get("price", 0))
+
+    return OrderQuote(quantity, filled_volume, total_price)
+
+
 def select_available_orders(
     orders: list[MarketOrder],
     *,
     is_buy_order: bool,
     limit: int,
     access_token: str | None,
+    origin_system_id: int | None = None,
+    origin_region_id: int | None = None,
+    quote_quantity: int | None = None,
 ) -> tuple[list[MarketOrder], dict[int, LocationInfo]]:
-    """Выбрать лучшие ордера, пропуская недоступные без SSO структуры."""
+    """Выбрать лучшие видимые и доступные по range ордера."""
     sorted_orders = get_best_orders(
         orders,
         is_buy_order=is_buy_order,
@@ -367,8 +473,29 @@ def select_available_orders(
         name, _ = locations[location_id]
         if name in {UNKNOWN_LOCATION, PRIVATE_STRUCTURE}:
             continue
+        order_system_id = locations[location_id][1]
+        if (
+            is_buy_order
+            and origin_system_id is not None
+            and origin_region_id is not None
+            and order_system_id is not None
+        ):
+            jumps = get_jump_count(origin_system_id, order_system_id)
+            if not is_buy_order_in_range(
+                order,
+                origin_system_id=origin_system_id,
+                origin_region_id=origin_region_id,
+                order_system_id=order_system_id,
+                jump_count=jumps,
+            ):
+                continue
         selected.append(order)
-        if len(selected) == limit:
+        enough_for_table = len(selected) >= limit
+        enough_for_quote = (
+            quote_quantity is None
+            or calculate_order_quote(selected, quote_quantity).missing_volume == 0
+        )
+        if enough_for_table and enough_for_quote:
             break
 
     selected_ids = {int(order.get("location_id", 0)) for order in selected}
@@ -385,29 +512,48 @@ def get_item_orders(
     limit: int = ORDERS_TO_SHOW,
     access_token: str | None = None,
     origin_system_id: int | None = None,
+    quantity: int = 1,
 ) -> tuple[
     list[MarketOrder],
     list[MarketOrder],
     dict[int, LocationInfo],
     dict[int, int],
+    OrderQuote,
+    OrderQuote,
 ]:
-    """Получить лучшие доступные ордера, локации и расстояния до них."""
+    """Получить ордера, расстояния и цены заданной партии."""
     orders = get_market_orders(REGION_ID, type_id)
-    sell_orders, sell_locations = select_available_orders(
+    origin_region_id = (
+        get_system_region_id(origin_system_id)
+        if origin_system_id is not None
+        else None
+    )
+    sell_candidates, sell_locations = select_available_orders(
         orders,
         is_buy_order=False,
         limit=limit,
         access_token=access_token,
+        quote_quantity=quantity,
     )
-    buy_orders, buy_locations = select_available_orders(
+    buy_candidates, buy_locations = select_available_orders(
         orders,
         is_buy_order=True,
         limit=limit,
         access_token=access_token,
+        origin_system_id=origin_system_id,
+        origin_region_id=origin_region_id,
+        quote_quantity=quantity,
     )
     location_info = sell_locations | buy_locations
     jump_counts = get_jump_counts(origin_system_id, location_info)
-    return sell_orders, buy_orders, location_info, jump_counts
+    return (
+        sell_candidates[:limit],
+        buy_candidates[:limit],
+        location_info,
+        jump_counts,
+        calculate_order_quote(sell_candidates, quantity),
+        calculate_order_quote(buy_candidates, quantity),
+    )
 
 
 def print_orders(
@@ -468,7 +614,7 @@ def main() -> None:
         return
 
     try:
-        sell_orders, buy_orders, location_info, _ = get_item_orders(type_id)
+        sell_orders, buy_orders, location_info, _, _, _ = get_item_orders(type_id)
     except RuntimeError as error:
         print(f"Ошибка: {error}")
         return
