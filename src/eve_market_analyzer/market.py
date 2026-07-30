@@ -17,9 +17,11 @@ REQUEST_TIMEOUT = 10
 ESI_BASE_URL = "https://esi.evetech.net/latest"
 UNKNOWN_LOCATION = "Название локации недоступно"
 PRIVATE_STRUCTURE = "Структура недоступна выбранному персонажу"
+STRUCTURE_ID_MIN = 1_000_000_000_000
 
 # Один ордер ESI представлен словарём с ключами вроде price и volume_remain.
 MarketOrder = dict[str, Any]
+LocationInfo = tuple[str, int | None]
 
 
 def load_items(file_path: Path) -> dict[str, int]:
@@ -120,6 +122,35 @@ def find_item(item_name: str, local_items: dict[str, int]) -> tuple[str, int]:
     return official_name, type_id
 
 
+def find_solar_system(system_name: str) -> tuple[str, int]:
+    """Преобразовать точное название солнечной системы в официальный ID."""
+    url = f"{ESI_BASE_URL}/universe/ids/"
+    try:
+        response = requests.post(
+            url,
+            params={"language": "en"},
+            json=[system_name.strip()],
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        systems = response.json().get("systems", [])
+        if not isinstance(systems, list):
+            raise ValueError("ESI вернул результат поиска неожиданного формата")
+    except (requests.RequestException, ValueError) as error:
+        raise RuntimeError(f"Не удалось найти солнечную систему: {error}") from error
+
+    if not systems:
+        raise RuntimeError(
+            "Солнечная система не найдена. Введите точное английское название, "
+            "например Jita."
+        )
+
+    try:
+        return str(systems[0]["name"]), int(systems[0]["id"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError("ESI вернул неполные данные солнечной системы") from error
+
+
 def get_market_orders(region_id: int, type_id: int) -> list[MarketOrder]:
     """Получить все страницы ордеров указанного предмета в регионе.
 
@@ -179,8 +210,8 @@ def get_market_orders(region_id: int, type_id: int) -> list[MarketOrder]:
 
 
 @lru_cache(maxsize=256)
-def get_station_name(location_id: int) -> str:
-    """Получить название NPC-станции по location_id рыночного ордера.
+def get_station_info(location_id: int) -> LocationInfo:
+    """Получить название и систему NPC-станции рыночного ордера.
 
     Публичный ESI не раскрывает большинство названий цитаделей без ESI
     Authentication, поэтому для недоступной локации возвращается пояснение.
@@ -192,16 +223,17 @@ def get_station_name(location_id: int) -> str:
         response.raise_for_status()
         data = response.json()
         name = data.get("name")
-        if isinstance(name, str):
-            return name
+        system_id = data.get("system_id")
+        if isinstance(name, str) and isinstance(system_id, int):
+            return name, system_id
     except (requests.RequestException, ValueError):
         pass
 
-    return UNKNOWN_LOCATION
+    return UNKNOWN_LOCATION, None
 
 
-def get_structure_name(location_id: int, access_token: str) -> str:
-    """Получить имя Upwell-структуры с авторизацией EVE SSO."""
+def get_structure_info(location_id: int, access_token: str) -> LocationInfo:
+    """Получить имя и систему Upwell-структуры с авторизацией EVE SSO."""
     url = f"{ESI_BASE_URL}/universe/structures/{location_id}/"
     try:
         response = requests.get(
@@ -212,33 +244,83 @@ def get_structure_name(location_id: int, access_token: str) -> str:
         response.raise_for_status()
         data = response.json()
         name = data.get("name")
-        if isinstance(name, str):
-            return name
+        system_id = data.get("solar_system_id")
+        if isinstance(name, str) and isinstance(system_id, int):
+            return name, system_id
     except requests.HTTPError as error:
         if error.response is not None and error.response.status_code in {403, 404}:
-            return PRIVATE_STRUCTURE
+            return PRIVATE_STRUCTURE, None
     except (requests.RequestException, ValueError):
         pass
-    return UNKNOWN_LOCATION
+    return UNKNOWN_LOCATION, None
 
 
-def get_location_names(
+def get_location_info(
+    location_id: int,
+    access_token: str | None = None,
+) -> LocationInfo:
+    """Получить доступные пользователю название и систему одной локации."""
+    # ID Upwell-структур лежат в отдельном диапазоне. Без SSO не отправляем
+    # заведомо бесполезный запрос станции и сразу скрываем такой ордер.
+    if location_id >= STRUCTURE_ID_MIN:
+        if not access_token:
+            return UNKNOWN_LOCATION, None
+        return get_structure_info(location_id, access_token)
+    return get_station_info(location_id)
+
+
+def get_location_info_map(
     orders: list[MarketOrder],
     access_token: str | None = None,
-) -> dict[int, str]:
-    """Создать справочник location_id → название для выбранных ордеров."""
+) -> dict[int, LocationInfo]:
+    """Создать справочник location_id → название и система локации."""
     location_ids = {
         int(order["location_id"])
         for order in orders
         if "location_id" in order
     }
-    location_names = {}
+    location_info = {}
     for location_id in location_ids:
-        name = get_station_name(location_id)
-        if name == UNKNOWN_LOCATION and access_token:
-            name = get_structure_name(location_id, access_token)
-        location_names[location_id] = name
-    return location_names
+        location_info[location_id] = get_location_info(location_id, access_token)
+    return location_info
+
+
+@lru_cache(maxsize=512)
+def get_jump_count(origin_system_id: int, destination_system_id: int) -> int:
+    """Получить число прыжков по безопасному маршруту ESI."""
+    if origin_system_id == destination_system_id:
+        return 0
+
+    url = (
+        f"{ESI_BASE_URL}/route/{origin_system_id}/{destination_system_id}/"
+    )
+    try:
+        response = requests.get(
+            url,
+            params={"flag": "shortest"},
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        route = response.json()
+        if not isinstance(route, list) or not route:
+            raise ValueError("ESI вернул маршрут неожиданного формата")
+        return len(route) - 1
+    except (requests.RequestException, ValueError) as error:
+        raise RuntimeError(f"Не удалось рассчитать маршрут: {error}") from error
+
+
+def get_jump_counts(
+    origin_system_id: int | None,
+    location_info: dict[int, LocationInfo],
+) -> dict[int, int]:
+    """Рассчитать прыжки до каждой доступной системы выбранных ордеров."""
+    if origin_system_id is None:
+        return {}
+    return {
+        location_id: get_jump_count(origin_system_id, system_id)
+        for location_id, (_, system_id) in location_info.items()
+        if system_id is not None
+    }
 
 
 def get_best_orders(
@@ -262,27 +344,76 @@ def get_best_orders(
     )[:limit]
 
 
+def select_available_orders(
+    orders: list[MarketOrder],
+    *,
+    is_buy_order: bool,
+    limit: int,
+    access_token: str | None,
+) -> tuple[list[MarketOrder], dict[int, LocationInfo]]:
+    """Выбрать лучшие ордера, пропуская недоступные без SSO структуры."""
+    sorted_orders = get_best_orders(
+        orders,
+        is_buy_order=is_buy_order,
+        limit=len(orders),
+    )
+    selected: list[MarketOrder] = []
+    locations: dict[int, LocationInfo] = {}
+
+    for order in sorted_orders:
+        location_id = int(order.get("location_id", 0))
+        if location_id not in locations:
+            locations[location_id] = get_location_info(location_id, access_token)
+        name, _ = locations[location_id]
+        if name in {UNKNOWN_LOCATION, PRIVATE_STRUCTURE}:
+            continue
+        selected.append(order)
+        if len(selected) == limit:
+            break
+
+    selected_ids = {int(order.get("location_id", 0)) for order in selected}
+    return selected, {
+        location_id: info
+        for location_id, info in locations.items()
+        if location_id in selected_ids
+    }
+
+
 def get_item_orders(
     type_id: int,
     *,
     limit: int = ORDERS_TO_SHOW,
     access_token: str | None = None,
-) -> tuple[list[MarketOrder], list[MarketOrder], dict[int, str]]:
-    """Получить лучшие Sell/Buy и названия их локаций для интерфейса."""
+    origin_system_id: int | None = None,
+) -> tuple[
+    list[MarketOrder],
+    list[MarketOrder],
+    dict[int, LocationInfo],
+    dict[int, int],
+]:
+    """Получить лучшие доступные ордера, локации и расстояния до них."""
     orders = get_market_orders(REGION_ID, type_id)
-    sell_orders = get_best_orders(orders, is_buy_order=False, limit=limit)
-    buy_orders = get_best_orders(orders, is_buy_order=True, limit=limit)
-    location_names = get_location_names(
-        sell_orders + buy_orders,
+    sell_orders, sell_locations = select_available_orders(
+        orders,
+        is_buy_order=False,
+        limit=limit,
         access_token=access_token,
     )
-    return sell_orders, buy_orders, location_names
+    buy_orders, buy_locations = select_available_orders(
+        orders,
+        is_buy_order=True,
+        limit=limit,
+        access_token=access_token,
+    )
+    location_info = sell_locations | buy_locations
+    jump_counts = get_jump_counts(origin_system_id, location_info)
+    return sell_orders, buy_orders, location_info, jump_counts
 
 
 def print_orders(
     title: str,
     orders: list[MarketOrder],
-    location_names: dict[int, str],
+    location_info: dict[int, LocationInfo],
 ) -> None:
     """Вывести ордера компактной таблицей без служебных полей ESI."""
     print(f"\n{title}")
@@ -301,7 +432,10 @@ def print_orders(
         volume = int(order.get("volume_remain", 0))
         min_volume = int(order.get("min_volume", 1))
         location_id = int(order.get("location_id", 0))
-        station_name = location_names.get(location_id, UNKNOWN_LOCATION)
+        station_name = location_info.get(
+            location_id,
+            (UNKNOWN_LOCATION, None),
+        )[0]
         print(
             f"{number:>2}  "
             f"{price:>16,.2f}  "
@@ -334,14 +468,11 @@ def main() -> None:
         return
 
     try:
-        sell_orders, buy_orders, location_names = get_item_orders(type_id)
+        sell_orders, buy_orders, location_info, _ = get_item_orders(type_id)
     except RuntimeError as error:
         print(f"Ошибка: {error}")
         return
 
     print(f"\nРынок: {item_name} — {REGION_NAME}")
-    print_orders("Лучшие предложения на продажу", sell_orders, location_names)
-    print_orders("Лучшие заявки на покупку", buy_orders, location_names)
-
-
-
+    print_orders("Лучшие предложения на продажу", sell_orders, location_info)
+    print_orders("Лучшие заявки на покупку", buy_orders, location_info)

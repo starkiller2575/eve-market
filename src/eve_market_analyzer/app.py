@@ -11,8 +11,10 @@ from .market import (
     ITEMS_FILE,
     REGION_NAME,
     UNKNOWN_LOCATION,
+    LocationInfo,
     MarketOrder,
     find_item,
+    find_solar_system,
     get_item_orders,
     load_items,
     save_item,
@@ -29,6 +31,7 @@ class MarketAnalyzerApp:
         self.root.minsize(950, 550)
 
         self.item_name = tk.StringVar()
+        self.origin_system = tk.StringVar()
         self.status = tk.StringVar(value="Готово к работе")
         self.sso_status = tk.StringVar()
         self.sso = EveSso()
@@ -92,6 +95,25 @@ class MarketAnalyzerApp:
         )
         self.view_button.pack(side="left", padx=(8, 0))
 
+        route_controls = ttk.Frame(main_frame)
+        route_controls.pack(fill="x", pady=(0, 12))
+        ttk.Label(
+            route_controls,
+            text="Ваша солнечная система:",
+        ).pack(side="left")
+        self.origin_entry = ttk.Entry(
+            route_controls,
+            textvariable=self.origin_system,
+            width=28,
+            font=("Segoe UI", 10),
+        )
+        self.origin_entry.pack(side="left", padx=(8, 0))
+        self.origin_entry.bind("<Return>", lambda _event: self.search_item())
+        ttk.Label(
+            route_controls,
+            text="(точное английское название, например Jita; можно оставить пустым)",
+        ).pack(side="left", padx=(8, 0))
+
         auth_controls = ttk.Frame(main_frame)
         auth_controls.pack(fill="x", pady=(0, 12))
         ttk.Label(auth_controls, textvariable=self.sso_status).pack(side="left")
@@ -108,7 +130,15 @@ class MarketAnalyzerApp:
         )
         self.logout_button.pack(side="left", padx=(8, 0))
 
-        columns = ("item", "side", "price", "volume", "minimum", "station")
+        columns = (
+            "item",
+            "side",
+            "price",
+            "volume",
+            "minimum",
+            "jumps",
+            "station",
+        )
         self.table = ttk.Treeview(main_frame, columns=columns, show="headings")
         headings = {
             "item": "Предмет",
@@ -116,6 +146,7 @@ class MarketAnalyzerApp:
             "price": "Цена, ISK",
             "volume": "Доступно",
             "minimum": "Мин. объём",
+            "jumps": "Прыжков",
             "station": "Станция / локация ордера",
         }
         widths = {
@@ -124,7 +155,8 @@ class MarketAnalyzerApp:
             "price": 120,
             "volume": 110,
             "minimum": 100,
-            "station": 500,
+            "jumps": 80,
+            "station": 420,
         }
         for column in columns:
             self.table.heading(column, text=headings[column])
@@ -205,7 +237,8 @@ class MarketAnalyzerApp:
         item_name: str,
         side: str,
         order: MarketOrder,
-        locations: dict[int, str],
+        locations: dict[int, LocationInfo],
+        jump_counts: dict[int, int],
     ) -> None:
         """Добавить один рыночный ордер в визуальную таблицу."""
         location_id = int(order.get("location_id", 0))
@@ -215,7 +248,8 @@ class MarketAnalyzerApp:
             f"{float(order.get('price', 0)):,.2f}",
             f"{int(order.get('volume_remain', 0)):,}",
             f"{int(order.get('min_volume', 1)):,}",
-            locations.get(location_id, UNKNOWN_LOCATION),
+            jump_counts.get(location_id, "—"),
+            locations.get(location_id, (UNKNOWN_LOCATION, None))[0],
         )
         tag = "sell" if side == "Sell" else "buy"
         self.table.insert("", "end", values=values, tags=(tag,))
@@ -223,6 +257,7 @@ class MarketAnalyzerApp:
     def search_item(self) -> None:
         """Найти предмет и показать пять лучших Sell и Buy ордеров."""
         entered_name = self.item_name.get().strip()
+        entered_system = self.origin_system.get().strip()
         if not entered_name:
             self._show_error("Введите точное английское название предмета")
             return
@@ -231,15 +266,29 @@ class MarketAnalyzerApp:
             str,
             list[MarketOrder],
             list[MarketOrder],
-            dict[int, str],
+            dict[int, LocationInfo],
+            dict[int, int],
+            str,
         ]:
             item_name, type_id = find_item(entered_name, load_items(ITEMS_FILE))
+            official_system = ""
+            origin_system_id = None
+            if entered_system:
+                official_system, origin_system_id = find_solar_system(entered_system)
             access_token = self.sso.get_access_token()
-            sell_orders, buy_orders, locations = get_item_orders(
+            sell_orders, buy_orders, locations, jump_counts = get_item_orders(
                 type_id,
                 access_token=access_token,
+                origin_system_id=origin_system_id,
             )
-            return item_name, sell_orders, buy_orders, locations
+            return (
+                item_name,
+                sell_orders,
+                buy_orders,
+                locations,
+                jump_counts,
+                official_system,
+            )
 
         self._run_in_background(
             operation,
@@ -253,16 +302,39 @@ class MarketAnalyzerApp:
             str,
             list[MarketOrder],
             list[MarketOrder],
-            dict[int, str],
+            dict[int, LocationInfo],
+            dict[int, int],
+            str,
         ],
     ) -> None:
         """Отобразить подробный результат одиночного поиска."""
-        item_name, sell_orders, buy_orders, locations = result
+        (
+            item_name,
+            sell_orders,
+            buy_orders,
+            locations,
+            jump_counts,
+            official_system,
+        ) = result
+        if official_system:
+            self.origin_system.set(official_system)
         self._clear_table()
         for order in sell_orders:
-            self._insert_order(item_name, "Sell", order, locations)
+            self._insert_order(
+                item_name,
+                "Sell",
+                order,
+                locations,
+                jump_counts,
+            )
         for order in buy_orders:
-            self._insert_order(item_name, "Buy", order, locations)
+            self._insert_order(
+                item_name,
+                "Buy",
+                order,
+                locations,
+                jump_counts,
+            )
 
     def add_item(self) -> None:
         """Найти официальный type_id и сохранить предмет в items.json."""
@@ -294,24 +366,32 @@ class MarketAnalyzerApp:
 
     def view_my_items(self) -> None:
         """Показать лучший Sell и Buy для всех предметов из items.json."""
-        def operation() -> list[
-            tuple[
-                str,
-                list[MarketOrder],
-                list[MarketOrder],
-                dict[int, str],
-            ]
-        ]:
+        entered_system = self.origin_system.get().strip()
+
+        def operation() -> tuple[list[tuple[
+            str,
+            list[MarketOrder],
+            list[MarketOrder],
+            dict[int, LocationInfo],
+            dict[int, int],
+        ]], str]:
             results = []
+            official_system = ""
+            origin_system_id = None
+            if entered_system:
+                official_system, origin_system_id = find_solar_system(entered_system)
             access_token = self.sso.get_access_token()
             for item_name, type_id in load_items(ITEMS_FILE).items():
-                sell_orders, buy_orders, locations = get_item_orders(
+                sell_orders, buy_orders, locations, jump_counts = get_item_orders(
                     type_id,
                     limit=1,
                     access_token=access_token,
+                    origin_system_id=origin_system_id,
                 )
-                results.append((item_name, sell_orders, buy_orders, locations))
-            return results
+                results.append(
+                    (item_name, sell_orders, buy_orders, locations, jump_counts)
+                )
+            return results, official_system
 
         self._run_in_background(
             operation,
@@ -321,22 +401,38 @@ class MarketAnalyzerApp:
 
     def _show_my_items(
         self,
-        results: list[
+        result: tuple[list[
             tuple[
                 str,
                 list[MarketOrder],
                 list[MarketOrder],
-                dict[int, str],
+                dict[int, LocationInfo],
+                dict[int, int],
             ]
-        ],
+        ], str],
     ) -> None:
         """Заполнить таблицу сводкой пользовательского списка."""
+        results, official_system = result
+        if official_system:
+            self.origin_system.set(official_system)
         self._clear_table()
-        for item_name, sell_orders, buy_orders, locations in results:
+        for item_name, sell_orders, buy_orders, locations, jump_counts in results:
             for order in sell_orders:
-                self._insert_order(item_name, "Sell", order, locations)
+                self._insert_order(
+                    item_name,
+                    "Sell",
+                    order,
+                    locations,
+                    jump_counts,
+                )
             for order in buy_orders:
-                self._insert_order(item_name, "Buy", order, locations)
+                self._insert_order(
+                    item_name,
+                    "Buy",
+                    order,
+                    locations,
+                    jump_counts,
+                )
 
     def _update_sso_status(self) -> None:
         """Обновить текст и доступность кнопок авторизации."""
@@ -395,5 +491,3 @@ def main() -> None:
     root = tk.Tk()
     MarketAnalyzerApp(root)
     root.mainloop()
-
-
