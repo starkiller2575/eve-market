@@ -14,10 +14,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
-
-PROJECT_DIRECTORY = Path(__file__).resolve().parent
-SETTINGS_FILE = PROJECT_DIRECTORY / "settings.json"
-SECRETS_FILE = PROJECT_DIRECTORY / "config" / "secrets.json"
+from .paths import SECRETS_FILE, SETTINGS_FILE
 
 AUTHORIZE_URL = "https://login.eveonline.com/v2/oauth/authorize/"
 TOKEN_URL = "https://login.eveonline.com/v2/oauth/token"

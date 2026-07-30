@@ -3,17 +3,17 @@ Option Explicit
 ' Этот запускатель можно переместить в любую папку, включая рабочий стол.
 ' Сам проект должен оставаться по указанному ниже абсолютному пути.
 Const PROJECT_DIRECTORY = "D:\eve market analyzer"
-Const APP_FILE = "app.py"
+Const APP_DIRECTORY = "src\eve_market_analyzer"
 
 Dim fileSystem
 Dim shell
-Dim appPath
+Dim appDirectoryPath
 Dim pythonwPath
 
 Set fileSystem = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 
-appPath = fileSystem.BuildPath(PROJECT_DIRECTORY, APP_FILE)
+appDirectoryPath = fileSystem.BuildPath(PROJECT_DIRECTORY, APP_DIRECTORY)
 pythonwPath = shell.ExpandEnvironmentStrings( _
     "%LOCALAPPDATA%\Python\bin\pythonw.exe" _
 )
@@ -25,9 +25,9 @@ If Not fileSystem.FileExists(pythonwPath) Then
     )
 End If
 
-If Not fileSystem.FileExists(appPath) Then
+If Not fileSystem.FolderExists(appDirectoryPath) Then
     MsgBox _
-        "Не найден файл проекта:" & vbCrLf & appPath & vbCrLf & vbCrLf & _
+        "Не найден каталог приложения:" & vbCrLf & appDirectoryPath & vbCrLf & vbCrLf & _
         "Если проект был перемещён, измените PROJECT_DIRECTORY " & _
         "в файле запуска.", _
         vbCritical, _
@@ -46,12 +46,14 @@ End If
 
 ' Режим /check нужен только для безопасной проверки запускателя.
 If WScript.Arguments.Named.Exists("check") Then
-    WScript.Echo "OK: " & pythonwPath & " -> " & appPath
+    WScript.Echo "OK: " & pythonwPath & " -> " & appDirectoryPath
     WScript.Quit 0
 End If
 
 shell.CurrentDirectory = PROJECT_DIRECTORY
-shell.Run Quote(pythonwPath) & " " & Quote(appPath), 0, False
+shell.Environment("PROCESS")("PYTHONPATH") = _
+    fileSystem.BuildPath(PROJECT_DIRECTORY, "src")
+shell.Run Quote(pythonwPath) & " -m eve_market_analyzer", 0, False
 
 
 Function Quote(value)

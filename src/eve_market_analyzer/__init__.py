@@ -1,0 +1,1 @@
+"""EVE Market Analyzer application package."""

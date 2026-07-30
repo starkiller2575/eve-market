@@ -8,10 +8,10 @@ from typing import Any
 
 import requests
 
+from .paths import ITEMS_FILE
 
 REGION_ID = 10000002  # The Forge — регион, в котором находится Jita.
 REGION_NAME = "The Forge"
-ITEMS_FILE = Path(__file__).with_name("items.json")
 ORDERS_TO_SHOW = 5
 REQUEST_TIMEOUT = 10
 ESI_BASE_URL = "https://esi.evetech.net/latest"
@@ -26,6 +26,7 @@ def load_items(file_path: Path) -> dict[str, int]:
     """Загрузить локальный справочник названий и type_id из JSON-файла."""
     if not file_path.exists():
         try:
+            file_path.parent.mkdir(parents=True, exist_ok=True)
             file_path.write_text("{}\n", encoding="utf-8")
         except OSError as error:
             raise RuntimeError(
@@ -343,5 +344,4 @@ def main() -> None:
     print_orders("Лучшие заявки на покупку", buy_orders, location_names)
 
 
-if __name__ == "__main__":
-    main()
+

@@ -6,8 +6,8 @@ from collections.abc import Callable
 from tkinter import messagebox, simpledialog, ttk
 from typing import Any
 
-from auth import DEFAULT_REDIRECT_URI, EveSso
-from market import (
+from .auth import DEFAULT_REDIRECT_URI, EveSso
+from .market import (
     ITEMS_FILE,
     REGION_NAME,
     UNKNOWN_LOCATION,
@@ -397,5 +397,3 @@ def main() -> None:
     root.mainloop()
 
 
-if __name__ == "__main__":
-    main()
