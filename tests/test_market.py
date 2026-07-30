@@ -2,8 +2,9 @@
 
 import sys
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -81,101 +82,90 @@ class MarketLocationTests(unittest.TestCase):
         self.assertEqual(market.get_jump_count(30000142, 30000142), 0)
 
 
-class BuyOrderRangeTests(unittest.TestCase):
-    def test_region_order_is_available_inside_the_forge(self) -> None:
-        self.assertTrue(
-            market.is_buy_order_in_range(
-                {"range": "region"},
-                origin_system_id=30000144,
-                origin_region_id=market.REGION_ID,
-                order_system_id=30000142,
-                jump_count=1,
-            )
-        )
-
-    def test_solar_system_order_is_only_available_in_same_system(self) -> None:
-        self.assertTrue(
-            market.is_buy_order_in_range(
-                {"range": "solarsystem"},
-                origin_system_id=30000142,
-                origin_region_id=market.REGION_ID,
-                order_system_id=30000142,
-                jump_count=0,
-            )
-        )
-        self.assertFalse(
-            market.is_buy_order_in_range(
-                {"range": "solarsystem"},
-                origin_system_id=30000144,
-                origin_region_id=market.REGION_ID,
-                order_system_id=30000142,
-                jump_count=1,
-            )
-        )
-
-    def test_numeric_range_uses_jump_count(self) -> None:
-        order = {"range": "5"}
-        common = {
-            "origin_system_id": 30000144,
-            "origin_region_id": market.REGION_ID,
-            "order_system_id": 30000142,
-        }
-        self.assertTrue(market.is_buy_order_in_range(order, jump_count=5, **common))
-        self.assertFalse(market.is_buy_order_in_range(order, jump_count=6, **common))
-
-    def test_station_order_is_conservatively_hidden(self) -> None:
-        self.assertFalse(
-            market.is_buy_order_in_range(
-                {"range": "station"},
-                origin_system_id=30000142,
-                origin_region_id=market.REGION_ID,
-                order_system_id=30000142,
-                jump_count=0,
-            )
-        )
-
-    def test_selection_replaces_buy_order_outside_range(self) -> None:
+class BuyOrderSelectionTests(unittest.TestCase):
+    def test_selection_does_not_filter_buy_orders_by_range(self) -> None:
         orders = [
             {
                 "price": 10.0,
                 "is_buy_order": True,
                 "location_id": 1,
-                "range": "1",
+                "range": "station",
             },
             {
                 "price": 9.0,
                 "is_buy_order": True,
                 "location_id": 2,
-                "range": "5",
+                "range": "region",
             },
         ]
-        systems = {1: ("Too far", 30000150), 2: ("Available", 30000145)}
+        systems = {1: ("Distant station", 30000150), 2: ("Other", 30000145)}
 
-        with (
-            patch.object(
-                market,
-                "get_location_info",
-                side_effect=lambda location_id, _token: systems[location_id],
-            ),
-            patch.object(
-                market,
-                "get_jump_count",
-                side_effect=lambda _origin, destination: {
-                    30000150: 6,
-                    30000145: 3,
-                }[destination],
-            ),
+        with patch.object(
+            market,
+            "get_location_info",
+            side_effect=lambda location_id, _token: systems[location_id],
         ):
             selected, _ = market.select_available_orders(
                 orders,
                 is_buy_order=True,
                 limit=1,
                 access_token=None,
-                origin_system_id=30000142,
-                origin_region_id=market.REGION_ID,
             )
 
-        self.assertEqual([order["price"] for order in selected], [9.0])
+        self.assertEqual([order["price"] for order in selected], [10.0])
+
+
+class MarketMetricsTests(unittest.TestCase):
+    def test_security_statuses_are_mapped_to_locations(self) -> None:
+        locations = {
+            60000001: ("Station A", 30000142),
+            60000002: ("Station B", 30000144),
+            60000003: (market.UNKNOWN_LOCATION, None),
+        }
+
+        with patch.object(
+            market,
+            "get_system_security_status",
+            side_effect=lambda system_id: {30000142: 0.945, 30000144: 0.442}[
+                system_id
+            ],
+        ):
+            statuses = market.get_location_security_statuses(locations)
+
+        self.assertEqual(statuses, {60000001: 0.945, 60000002: 0.442})
+
+    def test_previous_day_volume_uses_exact_utc_date(self) -> None:
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = [
+            {"date": "2026-07-28", "volume": 100},
+            {"date": "2026-07-29", "volume": 54321},
+            {"date": "2026-07-30", "volume": 999},
+        ]
+
+        with patch.object(market.requests, "get", return_value=response) as request:
+            volume = market.get_previous_day_volume(
+                market.REGION_ID,
+                34,
+                now=datetime(2026, 7, 30, 20, 0, tzinfo=UTC),
+            )
+
+        self.assertEqual(volume, 54321)
+        self.assertEqual(request.call_args.kwargs["params"]["type_id"], 34)
+
+    def test_previous_day_volume_is_zero_when_history_has_no_entry(self) -> None:
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = []
+
+        with patch.object(market.requests, "get", return_value=response):
+            volume = market.get_previous_day_volume(
+                market.REGION_ID,
+                34,
+                now=datetime(2026, 7, 30, 20, 0, tzinfo=UTC),
+            )
+
+        self.assertEqual(volume, 0)
 
 
 class OrderQuoteTests(unittest.TestCase):

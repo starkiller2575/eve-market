@@ -28,7 +28,7 @@ class MarketAnalyzerApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("EVE Market Analyzer")
-        self.root.geometry("1250x720")
+        self.root.geometry("1450x720")
         self.root.minsize(950, 550)
 
         self.item_name = tk.StringVar()
@@ -95,7 +95,7 @@ class MarketAnalyzerApp:
 
         self.view_button = ttk.Button(
             controls,
-            text="View my items",
+            text="Моё избранное",
             command=self.view_my_items,
         )
         self.view_button.pack(side="left", padx=(8, 0))
@@ -162,6 +162,8 @@ class MarketAnalyzerApp:
             "range",
             "jumps",
             "station",
+            "security",
+            "daily_volume",
         )
         self.table = ttk.Treeview(main_frame, columns=columns, show="headings")
         headings = {
@@ -170,9 +172,11 @@ class MarketAnalyzerApp:
             "price": "Цена, ISK",
             "volume": "Доступно",
             "minimum": "Мин. объём",
-            "range": "Buy range",
+            "range": "Диапазон Buy",
             "jumps": "Прыжков",
             "station": "Станция / локация ордера",
+            "security": "Безопасность",
+            "daily_volume": "Объём за вчера",
         }
         widths = {
             "item": 180,
@@ -182,7 +186,9 @@ class MarketAnalyzerApp:
             "minimum": 100,
             "range": 90,
             "jumps": 80,
-            "station": 420,
+            "station": 360,
+            "security": 105,
+            "daily_volume": 120,
         }
         for column in columns:
             self.table.heading(column, text=headings[column])
@@ -265,6 +271,8 @@ class MarketAnalyzerApp:
         order: MarketOrder,
         locations: dict[int, LocationInfo],
         jump_counts: dict[int, int],
+        security_statuses: dict[int, float],
+        previous_day_volume: int,
     ) -> None:
         """Добавить один рыночный ордер в визуальную таблицу."""
         location_id = int(order.get("location_id", 0))
@@ -277,6 +285,12 @@ class MarketAnalyzerApp:
             order.get("range", "—") if side == "Buy" else "—",
             jump_counts.get(location_id, "—"),
             locations.get(location_id, (UNKNOWN_LOCATION, None))[0],
+            (
+                f"{security_statuses[location_id]:.1f}"
+                if location_id in security_statuses
+                else "—"
+            ),
+            f"{previous_day_volume:,}",
         )
         tag = "sell" if side == "Sell" else "buy"
         self.table.insert("", "end", values=values, tags=(tag,))
@@ -302,6 +316,8 @@ class MarketAnalyzerApp:
             list[MarketOrder],
             dict[int, LocationInfo],
             dict[int, int],
+            dict[int, float],
+            int,
             str,
             OrderQuote,
             OrderQuote,
@@ -317,6 +333,8 @@ class MarketAnalyzerApp:
                 buy_orders,
                 locations,
                 jump_counts,
+                security_statuses,
+                previous_day_volume,
                 sell_quote,
                 buy_quote,
             ) = get_item_orders(
@@ -331,6 +349,8 @@ class MarketAnalyzerApp:
                 buy_orders,
                 locations,
                 jump_counts,
+                security_statuses,
+                previous_day_volume,
                 official_system,
                 sell_quote,
                 buy_quote,
@@ -350,6 +370,8 @@ class MarketAnalyzerApp:
             list[MarketOrder],
             dict[int, LocationInfo],
             dict[int, int],
+            dict[int, float],
+            int,
             str,
             OrderQuote,
             OrderQuote,
@@ -362,6 +384,8 @@ class MarketAnalyzerApp:
             buy_orders,
             locations,
             jump_counts,
+            security_statuses,
+            previous_day_volume,
             official_system,
             sell_quote,
             buy_quote,
@@ -376,6 +400,8 @@ class MarketAnalyzerApp:
                 order,
                 locations,
                 jump_counts,
+                security_statuses,
+                previous_day_volume,
             )
         for order in buy_orders:
             self._insert_order(
@@ -384,13 +410,11 @@ class MarketAnalyzerApp:
                 order,
                 locations,
                 jump_counts,
+                security_statuses,
+                previous_day_volume,
             )
         self.quote_summary.set(
-            self._format_quote_summary(
-                sell_quote,
-                buy_quote,
-                buy_is_filtered=bool(official_system),
-            )
+            self._format_quote_summary(sell_quote, buy_quote)
         )
 
     @staticmethod
@@ -411,20 +435,12 @@ class MarketAnalyzerApp:
         self,
         sell_quote: OrderQuote,
         buy_quote: OrderQuote,
-        *,
-        buy_is_filtered: bool,
     ) -> str:
         """Собрать понятную сводку покупки и продажи партии."""
-        range_note = (
-            "Buy отфильтрованы по доступности из выбранной системы."
-            if buy_is_filtered
-            else "Для проверки Buy range укажите вашу солнечную систему."
-        )
         return (
             f"Купить по Sell: {self._format_quote(sell_quote)}\n"
             f"Продать в Buy: {self._format_quote(buy_quote)}\n"
-            f"{range_note} Station-only Buy скрываются при проверке, поскольку "
-            "нужно находиться на конкретной станции."
+            "Buy выбираются только по выгодности цены, без ограничения дальности."
         )
 
     def add_item(self) -> None:
@@ -465,6 +481,8 @@ class MarketAnalyzerApp:
             list[MarketOrder],
             dict[int, LocationInfo],
             dict[int, int],
+            dict[int, float],
+            int,
             OrderQuote,
             OrderQuote,
         ]], str]:
@@ -480,6 +498,8 @@ class MarketAnalyzerApp:
                     buy_orders,
                     locations,
                     jump_counts,
+                    security_statuses,
+                    previous_day_volume,
                     sell_quote,
                     buy_quote,
                 ) = get_item_orders(
@@ -495,6 +515,8 @@ class MarketAnalyzerApp:
                         buy_orders,
                         locations,
                         jump_counts,
+                        security_statuses,
+                        previous_day_volume,
                         sell_quote,
                         buy_quote,
                     )
@@ -516,6 +538,8 @@ class MarketAnalyzerApp:
                 list[MarketOrder],
                 dict[int, LocationInfo],
                 dict[int, int],
+                dict[int, float],
+                int,
                 OrderQuote,
                 OrderQuote,
             ]
@@ -532,6 +556,8 @@ class MarketAnalyzerApp:
             buy_orders,
             locations,
             jump_counts,
+            security_statuses,
+            previous_day_volume,
             _sell_quote,
             _buy_quote,
         ) in results:
@@ -542,6 +568,8 @@ class MarketAnalyzerApp:
                     order,
                     locations,
                     jump_counts,
+                    security_statuses,
+                    previous_day_volume,
                 )
             for order in buy_orders:
                 self._insert_order(
@@ -550,6 +578,8 @@ class MarketAnalyzerApp:
                     order,
                     locations,
                     jump_counts,
+                    security_statuses,
+                    previous_day_volume,
                 )
 
     def _update_sso_status(self) -> None:
